@@ -38,8 +38,6 @@
 		1.0.9 - Simplify connect db logic - Use async connect.
 		1.0.10 - Use SourceMod 1.12 methodmaps.
 		1.0.11 - SQL auto reconnect: retry on connect failure and on lost connection.
-		1.0.15 - SQLite: when a lookup fails with "database disk image is malformed",
-				rebuild the table without the damaged row.
 */
 #pragma semicolon 1
 #pragma newdecls required
@@ -170,16 +168,11 @@ stock void HandleQueryError(const char[] sCallback, const char[] sError)
 	}
 }
 
-// SQLite only: a damaged record makes every read of that row fail with this
-// error, while the rest of the table and the primary key index stay readable
-// (Z.ESCAPE, 2026-11-29: 4 bytes of one row header overwritten, NiDE-gg/ze-configs-private#855).
 stock bool IsCorruptionError(const char[] sError)
 {
 	return (StrContains(sError, "malformed", false) != -1);
 }
 
-// Rebuilds the SQLite table without the row of this client when reading it fails.
-// The player loses their trial record and can take a trial again.
 stock void RepairClientRow(int iClient)
 {
 	if (g_bDBMySQL || g_hDatabase == null || g_bRepairing || g_bRepairDisabled)
@@ -195,8 +188,6 @@ stock void RepairClientRow(int iClient)
 
 	g_bRepairing = true;
 
-	// Answered from the primary key index alone (covering index): it gives the
-	// rowid of the damaged row without reading the row itself.
 	FormatEx(sQuery, sizeof(sQuery), "SELECT rowid FROM `vip_test` WHERE `auth` = '%s' LIMIT 1;", sAuth);
 
 	DataPack hPack = new DataPack();
@@ -208,8 +199,6 @@ public void SQL_Callback_RepairFindRow(Database hOwner, DBResultSet hQuery, cons
 {
 	if (hQuery == null || !hQuery.FetchRow())
 	{
-		// The index itself is damaged (or the row is gone): leave the file
-		// alone, it needs a manual rebuild while the server is stopped.
 		LogError("SQLite repair: cannot locate the damaged row of table vip_test%s%s. Repair the database file manually.", sError[0] ? ": " : "", sError);
 		g_bRepairing = false;
 		g_bRepairDisabled = true;
@@ -234,8 +223,6 @@ public void SQL_Callback_RepairFindRow(Database hOwner, DBResultSet hQuery, cons
 					`auth` VARCHAR(24) NOT NULL PRIMARY KEY, \
 					`end` INTEGER UNSIGNED NOT NULL);");
 
-	// Two rowid ranges: the table b-tree is searched by rowid, so the cell of
-	// the damaged row is never decoded.
 	FormatEx(sQuery, sizeof(sQuery), "INSERT INTO `vip_test_repair` (`auth`, `end`) SELECT `auth`, `end` FROM `vip_test` WHERE rowid < %d;", iRowId);
 	hTxn.AddQuery(sQuery);
 	FormatEx(sQuery, sizeof(sQuery), "INSERT INTO `vip_test_repair` (`auth`, `end`) SELECT `auth`, `end` FROM `vip_test` WHERE rowid > %d;", iRowId);
