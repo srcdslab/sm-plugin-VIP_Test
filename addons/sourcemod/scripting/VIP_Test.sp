@@ -53,7 +53,7 @@ public Plugin myinfo =
 	name = "[VIP] Test",
 	author = "Loneypro",
 	description = "Players can test vip features for a set of time",
-	version = "1.0.14",
+	version = "1.0.15",
 	url = ""
 };
 
@@ -61,6 +61,8 @@ Database g_hDatabase;
 Handle g_hReconnectTimer;
 bool g_bDBMySQL;
 bool g_bConnecting;
+bool g_bRepairing;
+bool g_bRepairDisabled;
 float g_fReconnectInterval;
 int g_iTestTime;
 int g_iTestInterval;
@@ -164,6 +166,93 @@ stock void HandleQueryError(const char[] sCallback, const char[] sError)
 		delete g_hDatabase;
 		Connect_DB();
 	}
+}
+
+stock bool IsCorruptionError(const char[] sError)
+{
+	return (StrContains(sError, "malformed", false) != -1);
+}
+
+stock void RepairClientRow(int iClient)
+{
+	if (g_bDBMySQL || g_hDatabase == null || g_bRepairing || g_bRepairDisabled)
+	{
+		return;
+	}
+
+	char sQuery[256], sAuth[32];
+	if (!GetClientAuthId(iClient, AuthId_Steam2, sAuth, sizeof(sAuth)))
+	{
+		return;
+	}
+
+	g_bRepairing = true;
+
+	FormatEx(sQuery, sizeof(sQuery), "SELECT rowid FROM `vip_test` WHERE `auth` = '%s' LIMIT 1;", sAuth);
+
+	DataPack hPack = new DataPack();
+	hPack.WriteString(sAuth);
+	g_hDatabase.Query(SQL_Callback_RepairFindRow, sQuery, hPack);
+}
+
+public void SQL_Callback_RepairFindRow(Database hOwner, DBResultSet hQuery, const char[] sError, DataPack hPack)
+{
+	if (hQuery == null || !hQuery.FetchRow())
+	{
+		LogError("SQLite repair: cannot locate the damaged row of table vip_test%s%s. Repair the database file manually.", sError[0] ? ": " : "", sError);
+		g_bRepairing = false;
+		g_bRepairDisabled = true;
+		delete hPack;
+		return;
+	}
+
+	if (g_hDatabase == null)
+	{
+		g_bRepairing = false;
+		delete hPack;
+		return;
+	}
+
+	int iRowId = hQuery.FetchInt(0);
+	hPack.WriteCell(iRowId);
+
+	char sQuery[256];
+	Transaction hTxn = new Transaction();
+	hTxn.AddQuery("DROP TABLE IF EXISTS `vip_test_repair`;");
+	hTxn.AddQuery("CREATE TABLE `vip_test_repair` (\
+					`auth` VARCHAR(24) NOT NULL PRIMARY KEY, \
+					`end` INTEGER UNSIGNED NOT NULL);");
+
+	FormatEx(sQuery, sizeof(sQuery), "INSERT INTO `vip_test_repair` (`auth`, `end`) SELECT `auth`, `end` FROM `vip_test` WHERE rowid < %d;", iRowId);
+	hTxn.AddQuery(sQuery);
+	FormatEx(sQuery, sizeof(sQuery), "INSERT INTO `vip_test_repair` (`auth`, `end`) SELECT `auth`, `end` FROM `vip_test` WHERE rowid > %d;", iRowId);
+	hTxn.AddQuery(sQuery);
+
+	hTxn.AddQuery("DROP TABLE `vip_test`;");
+	hTxn.AddQuery("ALTER TABLE `vip_test_repair` RENAME TO `vip_test`;");
+
+	g_hDatabase.Execute(hTxn, SQL_TxnSuccess_Repair, SQL_TxnFailure_Repair, hPack);
+}
+
+public void SQL_TxnSuccess_Repair(Database hDb, DataPack hPack, int iNumQueries, DBResultSet[] hResults, any[] queryData)
+{
+	char sAuth[32];
+	hPack.Reset();
+	hPack.ReadString(sAuth, sizeof(sAuth));
+	int iRowId = hPack.ReadCell();
+	delete hPack;
+
+	g_bRepairing = false;
+	LogMessage("SQLite repair: table vip_test rebuilt without its damaged row (rowid %d, %s).", iRowId, sAuth);
+}
+
+public void SQL_TxnFailure_Repair(Database hDb, DataPack hPack, int iNumQueries, const char[] sError, int iFailIndex, any[] queryData)
+{
+	delete hPack;
+
+	g_bRepairing = false;
+	g_bRepairDisabled = true;
+	LogError("SQLite repair: rebuilding table vip_test failed at query %d: %s. Repair the database file manually.", iFailIndex, sError);
 }
 
 public void DB_OnConnect(Database db, const char[] sError, any data)
@@ -303,6 +392,11 @@ public void SQL_Callback_SelectClient(Database hOwner, DBResultSet hQuery, const
 		if (iClient)
 		{
 			VIP_PrintToChatClient(iClient, "%t", "VIP_DB_UNAVAILABLE");
+
+			if (IsCorruptionError(sError))
+			{
+				RepairClientRow(iClient);
+			}
 		}
 		return;
 	}
@@ -372,6 +466,10 @@ public void SQL_Callback_SelectClientAuthorized(Database hOwner, DBResultSet hQu
 	if (hQuery == null)
 	{
 		HandleQueryError("SQL_Callback_SelectClientAuthorized", sError);
+		if (iClient && IsCorruptionError(sError))
+		{
+			RepairClientRow(iClient);
+		}
 		return;
 	}
 
