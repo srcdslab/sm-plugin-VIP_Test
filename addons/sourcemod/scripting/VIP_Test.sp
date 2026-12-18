@@ -53,7 +53,7 @@ public Plugin myinfo =
 	name = "[VIP] Test",
 	author = "Loneypro",
 	description = "Players can test vip features for a set of time",
-	version = "1.0.15",
+	version = "1.0.16",
 	url = ""
 };
 
